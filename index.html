@@ -90,7 +90,7 @@ label{font-weight:700;font-size:14px;display:block;margin:10px 0 4px}
 </head>
 <body>
 <header>
-  <div class="top"><h1>Ventas en recepción <span class="ver">v2.9</span></h1><div class="nav" id="nav" hidden></div></div>
+  <div class="top"><h1>Ventas en recepción <span class="ver">v2.11</span></h1><div class="nav" id="nav" hidden></div></div>
   <div class="cash" id="cash"></div>
 </header>
 <main id="main"><p class="empty">Cargando…</p></main>
@@ -142,26 +142,37 @@ const queue=fn=>{chain=chain.then(fn).catch(fail);return chain};
 const prods=()=>Object.entries(S.prod).filter(([,p])=>p.activo!==false).sort((a,b)=>String(a[1].nombre).localeCompare(String(b[1].nombre)));
 
 // ov = {k:'tipo:id', on:true|false} permite simular anular (on=true) o restaurar (on=false) un registro
-// Sigue el rastro de cada peso: cada retiro toma las ventas más antiguas del piso (primero entra, primero sale)
-// y cada entrega lleva consigo la parte de Mateo y de Matías que tenía quien entrega
+// Rastro del dinero: cada persona tiene una cola de lotes (de qué hijo es el dinero y cuánto),
+// en el orden en que llegó. Los retiros toman las ventas más antiguas del piso y las entregas
+// mueven exactamente los montos por origen que se indicaron al registrar la entrega.
 function trazaDinero(off){
   const ev=[];
   for(const v of S.ventas){const d=v.data();for(const i of d.items||[]){if(off(i,'v:'+(i.v||i.id)))continue;ev.push({t:i.ts,r:0,k:'s',piso:d.piso,du:S.prod[i.p]?.dueno||'Sin origen',val:i.q*i.pr})}}
   for(const f of S.fiados){const x=f.data();if(!x.pagado||off(x,'f:'+f.id))continue;for(const i of x.items||[])ev.push({t:x.pagado.ts,r:0,k:'s',piso:x.pagado.piso,du:S.prod[i.p]?.dueno||'Sin origen',val:i.q*i.pr})}
   for(const c of S.cobros){const d=c.data();if(off(d,'c:'+c.id))continue;ev.push({t:d.ts,r:1,k:'c',piso:d.piso,to:norm(d.a||'Eduardo'),m:Number(d.monto||0)})}
-  for(const x of S.entregas){const d=x.data();if(off(d,'e:'+x.id))continue;ev.push({t:d.ts,r:2,k:'e',de:norm(d.de),a:norm(d.a),m:Number(d.monto||0)})}
+  for(const x of S.entregas){const d=x.data();if(off(d,'e:'+x.id))continue;ev.push({t:d.ts,r:2,k:'e',de:norm(d.de),a:norm(d.a),m:Number(d.monto||0),des:d.des||null})}
   ev.sort((a,b)=>a.t-b.t||a.r-b.r);
-  const hb={},pools={},origen={};
-  const addTo=(who,own,amt)=>{hb[who]=hb[who]||{};hb[who][own]=(hb[who][own]||0)+amt};
+  const lots={},pools={},origen={};
+  const addLot=(who,own,amt)=>{if(!(amt>0.0001))return;(lots[who]=lots[who]||[]).push({own,amt})};
+  // Toma dinero de la cola de "who" (solo de "own" si se indica) y devuelve las piezas tomadas
+  const take=(who,own,amt)=>{let need=amt;const out=[];const arr=lots[who]||[];
+    for(const L of arr){if(need<=0.0001)break;if(L.amt<=0.0001)continue;if(own!==undefined&&L.own!==own)continue;const u=Math.min(need,L.amt);L.amt-=u;need-=u;out.push({own:L.own,amt:u})}
+    lots[who]=arr.filter(L=>Math.abs(L.amt)>0.0001);
+    if(need>0.0001)out.push({own:'Sin origen',amt:need,falta:true});
+    return out};
   for(const e of ev){
     if(e.k==='s'){(pools[e.piso]=pools[e.piso]||[]).push({du:e.du,rem:e.val})}
     else if(e.k==='c'){let need=e.m;const p=pools[e.piso]||[];
-      while(need>0.0001&&p.length){const f=p[0],u=Math.min(need,f.rem);addTo(e.to,f.du,u);f.rem-=u;need-=u;if(f.rem<=0.0001)p.shift()}
-      if(need>0.0001)addTo(e.to,'Sin origen',need)}
-    else{const h=hb[e.de]||{},tot=Object.values(h).reduce((s,v)=>s+v,0);
-      if(tot>0){for(const o in h){const amt=e.m*h[o]/tot;h[o]-=amt;addTo(e.a,o,amt)}}
-      else{addTo(e.de,'Sin origen',-e.m);addTo(e.a,'Sin origen',e.m)}}
+      while(need>0.0001&&p.length){const f=p[0],u=Math.min(need,f.rem);addLot(e.to,f.du,u);f.rem-=u;need-=u;if(f.rem<=0.0001)p.shift()}
+      if(need>0.0001)addLot(e.to,'Sin origen',need)}
+    else{
+      const pedidos=e.des?Object.entries(e.des).map(([o,x])=>[o,Number(x)||0]):[[undefined,e.m]];
+      for(const [o,x] of pedidos)for(const p of take(e.de,o,x)){
+        if(p.falta){addLot(e.a,'Sin origen',p.amt);(lots[e.de]=lots[e.de]||[]).push({own:'Sin origen',amt:-p.amt})}
+        else addLot(e.a,p.own,p.amt)}
+    }
   }
+  const hb={};for(const who in lots){hb[who]={};for(const L of lots[who])hb[who][L.own]=(hb[who][L.own]||0)+L.amt}
   for(const p in pools)for(const f of pools[p])if(f.rem>0.0001)origen[f.du]=(origen[f.du]||0)+f.rem;
   return{hb,origen};
 }
@@ -528,14 +539,23 @@ const act={
   selA:v=>{sheetData.a=v;document.querySelectorAll('#sheet [data-a=selA]').forEach(b=>b.classList.toggle('on',b.dataset.v===v))},
   okCobro:()=>{const m=Number($('#mto').value),{k,a}=sheetData;if(!(m>0))return toast('Escribe un monto válido');if(!a)return toast('Elige quién recibe el dinero');closeSheet();
     queue(async()=>{await db.collection('cobros').add({piso:Number(k[0]),turno:k[1],monto:m,a,ts:Date.now()});toast('Retiro registrado ✓')})},
-  entregar:v=>{const [de,rest]=v.split('>'),[pre,mx]=(rest||'').split('|');const c=calc(),v0=mx?Number(mx):Math.max(0,c.hold[de]||0);sheetData={de,a:pre||null,max:Math.max(0,c.hold[de]||0)};
-    openSheet(`<h3>${esc(de)} entrega dinero</h3><p class="note">Tiene ${money(sheetData.max)} en sus manos.</p>
-    ${repartoKids(c).map(r=>`<p class="note">Del dinero que tienes, es de ${r.d}: <b>${money(r.f)}</b></p>`).join('')}
-    <label for="mto">Monto</label><input id="mto" type="number" inputmode="decimal" min="0" step="any" value="${Math.round(v0*100)/100}">
+  entregar:v=>{const [de,rest]=v.split('>'),[pre]=(rest||'').split('|');const c=calc(),hb=c.hb[de]||{};
+    const orig=Object.entries(hb).filter(([,x])=>x>0.009);const total=orig.reduce((s,[,x])=>s+x,0);
+    // Si es para un hijo, por defecto se entrega lo que es de ese hijo; si no, se entrega todo por origen
+    const pf=o=>pre?(o===pre?Math.floor(hb[o]):''):Math.floor(hb[o]);
+    sheetData={de,a:pre||null,orig};
+    openSheet(`<h3>${esc(de)} entrega dinero</h3><p class="note">Tiene ${money(total)} en sus manos. Escribe cuánto entregas de cada origen:</p>
+    ${orig.length?orig.map(([o,x])=>`<label>Dinero de ${esc(o)} (tiene ${money(x)})</label><input type="number" inputmode="numeric" min="0" data-orig="${esc(o)}" value="${pf(o)}">`).join(''):'<p class="empty">No tiene dinero para entregar.</p>'}
     <label>¿A quién se lo entrega?</label><div class="pick two">${QUIEN.filter(q=>q!==de).map(q=>`<button data-a="selA" data-v="${q}" class="${q===pre?'on':''}">${q}</button>`).join('')}</div>
     <button class="dk wide" data-a="okEnt" style="margin-top:14px">Registrar entrega</button><button class="ghost wide" data-a="cerrar">Cancelar</button>`)},
-  okEnt:()=>{const m=Number($('#mto').value),{de,a,max}=sheetData;if(!(m>0))return toast('Escribe un monto válido');if(!a)return toast('Elige a quién se entrega');if(m>max+0.009)return toast(de+' solo tiene '+money(max));closeSheet();
-    queue(async()=>{await db.collection('entregas').add({de,a,monto:m,ts:Date.now()});toast('Entrega registrada ✓')})},
+  okEnt:()=>{const {de,a}=sheetData;const hb=calc().hb[de]||{};const des={};let m=0;
+    for(const inp of document.querySelectorAll('#sheet [data-orig]')){const o=inp.dataset.orig,x=Math.floor(Number(inp.value)||0);
+      if(x<0)return toast('Los montos no pueden ser negativos');
+      if(x>0){const have=hb[o]||0;if(x>have+0.009)return toast(de+' solo tiene '+money(have)+' de '+o);des[o]=x;m+=x}}
+    if(m<=0)return toast('Escribe el monto que entregas');
+    if(!a)return toast('Elige a quién se entrega');
+    closeSheet();
+    queue(async()=>{await db.collection('entregas').add({de,a,monto:m,des,ts:Date.now()});toast('Entrega registrada ✓')})},
   periodo:v=>{periodo=v;render()},
   asignar:v=>{const [id,n,pp]=v.split('|');const sol=S.sol.find(x=>x.id===id)?.data()||{};const h=DUENOS.includes(n),ed=n==='Eduardo';
     const entry=h?{hijo:n}:ed?{admin:'Eduardo',piso:Number(pp)}:{piso:Number(n)};
